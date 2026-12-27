@@ -1,8 +1,8 @@
 <?php
 /**
- * Plugin Name: KOBA-I Audio - Jubilee Edition
- * Version: 6.2.0
- * Description: Version 6.2.0: Isolated illustrated-page presentation plus illustrated reflowable EPUB support.
+ * Plugin Name: KOBA-I Audio - Author Studio
+ * Version: 6.3.4
+ * Description: Author Studio with isolated Collections, chapter links and Play All.
  * Author: Kendall Aaron
  * Text Domain: Jubilee Works
  */
@@ -26,7 +26,7 @@ if ( class_exists( 'KobaAudioUpdater' ) ) {
 }
 
 // 1. CONSTANTS
-define( 'KOBA_IA_VERSION', '6.2.0' );
+define( 'KOBA_IA_VERSION', '6.3.4' );
 define( 'KOBA_IA_PATH', plugin_dir_path( __FILE__ ) );
 define( 'KOBA_IA_URL', plugin_dir_url( __FILE__ ) );
 
@@ -77,6 +77,7 @@ $modules = [
     'includes/admin.php',
     'includes/security.php',
     'includes/gateway-security.php',
+    'includes/private-preview.php',
     'includes/shortcodes-v2.php', 
     'includes/updater.php',
 ];
@@ -205,6 +206,15 @@ add_action('init', 'koba_maybe_refresh_publication_rewrites', 99);
 /* =========================================================================
     🤖 AUTONOMOUS AGENT ENDPOINT: /wp-json/kobai/v1/publish-vault
 ========================================================================= */
+// A stored response could outlive a withdrawal, price or membership change.
+add_filter('rest_post_dispatch', function ($response, $server, $request) {
+    if (strcasecmp(untrailingslashit($request->get_route()), '/kobai/v1/storefront-catalog') === 0) {
+        $response->header('Cache-Control', 'private, no-store, no-cache, must-revalidate, max-age=0');
+        $response->header('Expires', 'Wed, 11 Jan 1984 05:00:00 GMT');
+    }
+    return $response;
+}, PHP_INT_MAX, 3);
+
 add_action('rest_api_init', function () {
     register_rest_route('kobai/v1', '/storefront-catalog', [
         'methods'             => 'GET',
@@ -213,12 +223,17 @@ add_action('rest_api_init', function () {
     ]);
     register_rest_route('kobai/v1', '/publish-vault', [
         'methods'             => 'POST',
-        'callback'            => 'koba_agent_create_vault_page',
+        'callback'            => 'koba_gateway_write_publication',
         'permission_callback' => 'koba_authorize_gateway_publication_write'
+    ]);
+    register_rest_route('kobai/v1', '/publication-readback', [
+        'methods'             => 'POST',
+        'callback'            => 'koba_get_publication_confirmation_receipt',
+        'permission_callback' => 'koba_authorize_gateway_publication_readback'
     ]);
     register_rest_route('kobai/v1', '/update-chapter-audio', [
         'methods'             => 'POST',
-        'callback'            => 'koba_agent_create_vault_page',
+        'callback'            => 'koba_gateway_write_publication',
         'permission_callback' => 'koba_authorize_gateway_publication_write'
     ]);
 });
@@ -392,7 +407,8 @@ function koba_agent_create_vault_page($request) {
     } else {
         $bookshelf_content = (string) $bookshelf_page->post_content;
         $has_catalog = has_shortcode($bookshelf_content, 'koba_window')
-            || has_shortcode($bookshelf_content, 'jubilee_catalog');
+            || has_shortcode($bookshelf_content, 'jubilee_catalog')
+            || has_shortcode($bookshelf_content, 'koba_shelf');
 
         if (!$has_catalog) {
             $bookshelf_update = wp_update_post(array(
@@ -465,7 +481,14 @@ function initialize_koba_studio_cors_policy() {
         $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
         $has_studio_key = !empty($_SERVER['HTTP_X_STUDIO_KEY']) || !empty($_SERVER['HTTP_X_KOBAI_LICENSE_KEY']);
         
-        if ($origin === 'https://dashboard.koba-i.com' || $origin === 'http://localhost:3000' || $origin === 'http://localhost:3002' || $has_studio_key) {
+        $allowed_origins = array('https://dashboard.koba-i.com', 'http://localhost:3000', 'http://localhost:3002');
+        // A site that sets KOBA_DASHBOARD_URL (e.g. a staging dashboard) must also pass CORS.
+        $configured_origin = koba_get_dashboard_url();
+        $configured_parts = wp_parse_url($configured_origin);
+        if (!empty($configured_parts['scheme']) && !empty($configured_parts['host'])) {
+            $allowed_origins[] = $configured_parts['scheme'] . '://' . $configured_parts['host'] . (!empty($configured_parts['port']) ? ':' . $configured_parts['port'] : '');
+        }
+        if (in_array($origin, $allowed_origins, true) || $has_studio_key) {
             header("Access-Control-Allow-Origin: " . ($origin ? $origin : "*"));
             header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
             header("Access-Control-Allow-Credentials: true");
@@ -482,7 +505,7 @@ function initialize_koba_studio_cors_policy() {
 
 add_action('admin_menu', 'register_koba_audio_dashboard_links', 20);
 function register_koba_audio_dashboard_links() {
-    add_submenu_page('edit.php?post_type=koba_publication', 'Central Dashboard', '➡️ KOBA-I Dashboard', 'manage_options', 'https://dashboard.koba-i.com');
+    add_submenu_page('edit.php?post_type=koba_publication', 'Central Dashboard', '➡️ KOBA-I Dashboard', 'manage_options', koba_get_dashboard_url());
 }
 
 add_action('admin_menu', 'koba_register_license_page');
@@ -536,6 +559,20 @@ add_action('admin_notices', function() {
 });
 
 function koba_proxy_storefront_catalog($request) {
+    // PHP collapses repeated keys before REST dispatch. Validate the raw selector
+    // before attempting a token refresh or making any request to the Dashboard.
+    $collection = $request->get_param('collection');
+    $selectors = array();
+    foreach (preg_split('/[&;]/', (string) ($_SERVER['QUERY_STRING'] ?? '')) as $pair) {
+        $parts = explode('=', $pair, 2);
+        $key = ltrim(urldecode($parts[0]), ' ');
+        if (preg_match('/^collection(?:$|\[|\x00)/D', $key)) {
+            $selectors[] = $key === 'collection' ? urldecode($parts[1] ?? '') : false;
+        }
+    }
+    if ($selectors && (count($selectors) !== 1 || !is_string($selectors[0]) || $selectors[0] !== $collection)) {
+        return new WP_REST_Response(array('success'=>false,'error'=>'Invalid collection.'), 400);
+    }
     $token = sanitize_text_field(get_option('koba_storefront_site_token', ''));
     $identity_refreshed = false;
     if ($token === '') {
@@ -549,6 +586,13 @@ function koba_proxy_storefront_catalog($request) {
 
     $query = array();
     $scope = sanitize_key($request->get_param('scope'));
+    if ($collection !== null) {
+        if (!is_string($collection) || !preg_match('/^col_[a-f0-9]{32}$/D', $collection)
+            || $scope !== 'tenant' || $request->get_param('asset') !== null) {
+            return new WP_REST_Response(array('success'=>false,'error'=>'Invalid collection.'), 400);
+        }
+        $query['collection'] = $collection;
+    }
     $type = sanitize_key($request->get_param('type'));
     $asset = sanitize_text_field($request->get_param('asset'));
     if (in_array($scope, array('tenant', 'global'), true)) $query['scope'] = $scope;
@@ -585,7 +629,7 @@ function koba_proxy_storefront_catalog($request) {
 
         $payload = json_decode(wp_remote_retrieve_body($response), true);
         $retry_status = wp_remote_retrieve_response_code($response);
-        if ($retry_status < 200 || $retry_status >= 300 || !is_array($payload)) {
+        if ($collection === null && ($retry_status < 200 || $retry_status >= 300 || !is_array($payload))) {
             return koba_storefront_identity_refresh_error();
         }
     }
@@ -596,6 +640,19 @@ function koba_proxy_storefront_catalog($request) {
             'code' => 'STOREFRONT_CATALOG_INVALID_RESPONSE',
             'error' => 'The storefront returned an invalid response.',
         );
+    }
+    if ($collection !== null) {
+        $upstream = (int) wp_remote_retrieve_response_code($response);
+        if ($upstream < 200 || $upstream >= 300) {
+            return new WP_REST_Response(array('success'=>false,'error'=>'Collection unavailable.'),
+                $upstream >= 400 && $upstream <= 599 ? $upstream : 502);
+        }
+        if (($payload['success'] ?? false) !== true || !is_array($payload['products'] ?? null)
+            || ($payload['schema'] ?? '') !== 'shelves.v1' || ($payload['collection'] ?? '') !== $collection
+            || ($payload['scope'] ?? '') !== 'tenant' || ($payload['mode'] ?? '') !== 'collection') {
+            return new WP_REST_Response(array('success'=>false,'error'=>'Collection unavailable.'), 502);
+        }
+        return new WP_REST_Response($payload, 200, array('Cache-Control'=>'private, no-store'));
     }
     return new WP_REST_Response($payload, wp_remote_retrieve_response_code($response));
 }
@@ -676,6 +733,14 @@ function koba_enforce_license_lock() {
         remove_shortcode('jubilee_catalog');
         add_shortcode('jubilee_catalog', function() { return '<div style="padding: 20px; background: #fee2e2; color: #991b1b; text-align: center;"><strong>Jubilee Matrix Error:</strong> Associated parent platform is not activated.</div>'; });
     }
+}
+
+// Keep this versioned stylesheet fresh when SiteGround removes resource queries.
+add_filter('sgo_rqs_exclude', 'koba_preserve_catalog_style_version');
+function koba_preserve_catalog_style_version($excluded) {
+    $excluded[] = 'koba-i-audio/assets/bloom-style.css';
+    $excluded[] = 'koba-i-audio/assets/bloom-style.min.css';
+    return $excluded;
 }
 
 add_action(
@@ -829,8 +894,33 @@ function koba_render_bloom_player_shortcode(
     return ob_get_clean();
 }
 
+add_shortcode(
+    'koba_bloom_player',
+    'koba_render_bloom_player_shortcode'
+);
+
+add_shortcode('koba_shelf', function($atts) {
+    $id = $atts['collection_id'] ?? '';
+    $section = $atts['section'] ?? 'all';
+    if (!is_string($id) || !preg_match('/^col_[a-f0-9]{32}$/D', $id)
+        || !in_array($section, array('all','paid','spoken-free','written-free'), true)
+        || get_option('koba_license_status') !== 'active' || !get_option('koba_license_key', '')) {
+        return '<p role="alert">Collection unavailable.</p>';
+    }
+    // A stale generic catalog script must never see this root.
+    return sprintf('<div id="%s" class="jubilee-shelf-v1" data-collection="%s" data-section="%s" aria-live="polite">Collection unavailable.</div>',
+        esc_attr(wp_unique_id('jubilee-shelf-')), esc_attr($id), esc_attr($section));
+});
+
 function render_jubilee_matrix_buyer_catalog($atts) {
-    $args = shortcode_atts(array('author' => '', 'type' => '', 'scope' => 'tenant'), $atts);
+    $args = shortcode_atts(array('author' => '', 'type' => '', 'scope' => 'tenant', 'section' => 'all'), $atts);
+    $allowed_sections = array('all', 'paid', 'written-free', 'spoken-free');
+    $catalog_section = sanitize_key($args['section']);
+    if (!in_array($catalog_section, $allowed_sections, true)) {
+        $catalog_section = 'all';
+    }
+    static $catalog_instance = 0;
+    $catalog_instance++;
     $studio_key = sanitize_text_field(
         get_option('koba_license_key', '')
     );
@@ -840,16 +930,18 @@ function render_jubilee_matrix_buyer_catalog($atts) {
     }
     
     return sprintf(
-        '<div id="jubilee-catalog-root" data-author="%s" data-studio-key="%s" data-type="%s" data-scope="%s" class="jubilee-matrix-loading">
+        '<div id="jubilee-catalog-root-%d" data-author="%s" data-studio-key="%s" data-type="%s" data-scope="%s" data-section="%s" class="jubilee-catalog-root jubilee-matrix-loading">
             <div class="jubilee-spinner-wrapper" style="text-align:center; padding: 40px 0;">
                 <div class="jubilee-spinner" style="display:inline-block; width:40px; height:40px; border:4px solid #333; border-top-color:#f97316; border-radius:50%%; animation: jSpin 1s linear infinite;"></div>
             </div>
          </div>
          <style>@keyframes jSpin { to { transform: rotate(360deg); } }</style>',
+        $catalog_instance,
         esc_attr($args['author']),
         esc_attr($studio_key),
         esc_attr($args['type']),
-        esc_attr($args['scope'] === 'global' ? 'global' : 'tenant')
+        esc_attr($args['scope'] === 'global' ? 'global' : 'tenant'),
+        esc_attr($catalog_section)
     );
 }
 
@@ -864,6 +956,7 @@ function koba_render_window_shortcode($atts = array()) {
             'author' => '',
             'type'   => '',
             'scope'  => 'tenant',
+            'section' => 'all',
         ),
         $atts,
         'koba_window'
@@ -878,6 +971,7 @@ function koba_render_window_shortcode($atts = array()) {
                 $atts['type']
             ),
             'scope' => sanitize_key($atts['scope']),
+            'section' => sanitize_key($atts['section']),
         )
     );
 }
@@ -1447,12 +1541,15 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
         let currentIndex = 0;
         let currentVisualPage = 0;
         let currentVisualPageCount = 1;
+        let currentContentAnchor = null;
+        let restoreContentAnchorOnNextMeasure = false;
         let isTransitioning = false;
         let hudIdleTimeout;
         let annotationSelection = null;
         let annotations = [];
         let illustratedBook = null;
         let illustratedGroupSignature = "";
+        let activeIllustratedPageIdentity = null;
 
         try {
             const savedAnnotations = JSON.parse(localStorage.getItem(annotationKey) || "[]");
@@ -1528,6 +1625,8 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
         settingsButton.className = "koba-reader-settings-button";
         settingsButton.textContent = "Aa";
         settingsButton.setAttribute("aria-label", "Adjust composition styles");
+        settingsButton.setAttribute("aria-controls", "koba-reader-settings-panel");
+        settingsButton.setAttribute("aria-expanded", "false");
         settingsButton.style.cssText = "background:#1f2937; color:#fff; border:1px solid #374151; width:42px; height:42px; border-radius:6px; cursor:pointer; font-size:16px; font-weight:700; justify-self:center;";
 
         const fullscreenButton = document.createElement("button");
@@ -1547,9 +1646,12 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
         navTray.append(previousButton, pageIndicator, settingsButton, fullscreenButton, nextButton);
 
         const settingsPanel = document.createElement("div");
+        settingsPanel.id = "koba-reader-settings-panel";
         settingsPanel.classList.add("koba-reader-settings");
         settingsPanel.hidden = true;
-        settingsPanel.style.cssText = "width:min(82vw, 920px); box-sizing:border-box; padding:16px; display:grid; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:14px; background:rgba(15,20,28,.96); border:1px solid #273244; border-radius:10px; font-family:system-ui,sans-serif; color:#fff; margin-top:2px; box-shadow:0 8px 24px rgba(0,0,0,0.3); opacity:0; transition: opacity 200ms ease-in-out; z-index:90;";
+        settingsPanel.inert = true;
+        settingsPanel.setAttribute("aria-hidden", "true");
+        settingsPanel.style.cssText = "width:min(82vw, 920px); box-sizing:border-box; padding:16px; display:none; grid-template-columns:repeat(auto-fit, minmax(130px, 1fr)); gap:14px; background:rgba(15,20,28,.96); border:1px solid #273244; border-radius:10px; font-family:system-ui,sans-serif; color:#fff; margin-top:2px; box-shadow:0 8px 24px rgba(0,0,0,0.3); opacity:0; pointer-events:none; transition: opacity 200ms ease-in-out; z-index:90;";
 
         function createSettingGroup(labelText) {
             const group = document.createElement("label");
@@ -1628,7 +1730,10 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
 
         function showHUD() {
             navTray.style.opacity = "1"; navTray.style.pointerEvents = "auto";
-            if (!settingsPanel.hidden) { settingsPanel.style.opacity = "1"; settingsPanel.style.pointerEvents = "auto"; }
+            if (!settingsPanel.hidden && settingsPanel.getAttribute("aria-hidden") !== "true") {
+                settingsPanel.style.opacity = "1";
+                settingsPanel.style.pointerEvents = "auto";
+            }
             resetHUDTimeout();
         }
 
@@ -1641,6 +1746,53 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             clearTimeout(hudIdleTimeout);
             if (settingsPanel.hidden && !hudHasFocus()) { hudIdleTimeout = setTimeout(hideHUD, 3000); }
         }
+
+        // KOBA_READER_SETTINGS_STATE_START
+        let settingsCloseTimeout = null;
+
+        function openSettingsPanel() {
+            window.clearTimeout(settingsCloseTimeout);
+            settingsCloseTimeout = null;
+            settingsPanel.hidden = false;
+            settingsPanel.inert = false;
+            settingsPanel.setAttribute("aria-hidden", "false");
+            settingsPanel.style.display = "grid";
+            settingsPanel.style.pointerEvents = "auto";
+            settingsButton.setAttribute("aria-expanded", "true");
+            void settingsPanel.offsetHeight;
+            settingsPanel.style.opacity = "1";
+        }
+
+        function closeSettingsPanel({ immediate = false, restoreFocus = true } = {}) {
+            window.clearTimeout(settingsCloseTimeout);
+            settingsCloseTimeout = null;
+            settingsPanel.style.opacity = "0";
+            settingsPanel.style.pointerEvents = "none";
+            settingsPanel.inert = true;
+            settingsPanel.setAttribute("aria-hidden", "true");
+            settingsButton.setAttribute("aria-expanded", "false");
+
+            if (settingsPanel.contains(document.activeElement)) {
+                if (restoreFocus && !settingsButton.hidden) {
+                    settingsButton.focus({ preventScroll: true });
+                } else if (typeof document.activeElement.blur === "function") {
+                    document.activeElement.blur();
+                }
+            }
+
+            const finishClose = () => {
+                settingsPanel.hidden = true;
+                settingsPanel.style.display = "none";
+                settingsCloseTimeout = null;
+            };
+
+            if (immediate) {
+                finishClose();
+            } else {
+                settingsCloseTimeout = window.setTimeout(finishClose, 200);
+            }
+        }
+        // KOBA_READER_SETTINGS_STATE_END
 
         function saveAnnotations() {
             localStorage.setItem(annotationKey, JSON.stringify(annotations));
@@ -1694,7 +1846,11 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             if (!body) return;
             const sourceText = body.dataset.sourceText || body.textContent || "";
             body.dataset.sourceText = sourceText;
-            body.replaceChildren();
+
+            body.querySelectorAll("mark.koba-reader-highlight").forEach(mark => {
+                mark.replaceWith(document.createTextNode(mark.textContent || ""));
+            });
+            body.normalize();
 
             const highlights = annotations
                 .filter(item => item.type === "highlight" && Number(item.sectionIndex) === sectionIndex)
@@ -1702,18 +1858,38 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
                 .filter(item => Number.isInteger(item.start) && Number.isInteger(item.end) && item.start >= 0 && item.end > item.start && item.end <= sourceText.length)
                 .sort((left, right) => left.start - right.start || left.end - right.end);
 
-            let cursor = 0;
-            highlights.forEach(highlight => {
-                if (highlight.start < cursor) return;
-                if (highlight.start > cursor) body.appendChild(document.createTextNode(sourceText.slice(cursor, highlight.start)));
-                const mark = document.createElement("mark");
-                mark.className = "koba-reader-highlight";
-                mark.dataset.annotationId = highlight.id;
-                mark.textContent = sourceText.slice(highlight.start, highlight.end);
-                body.appendChild(mark);
-                cursor = highlight.end;
+            if (!highlights.length) return;
+
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            const textNodes = [];
+            let globalOffset = 0;
+            while (walker.nextNode()) {
+                const node = walker.currentNode;
+                const value = node.nodeValue || "";
+                textNodes.push({ node, value, start: globalOffset, end: globalOffset + value.length });
+                globalOffset += value.length;
+            }
+
+            textNodes.forEach(({ node, value, start, end }) => {
+                const intersections = highlights.filter(highlight => highlight.start < end && highlight.end > start);
+                if (!intersections.length) return;
+                const fragment = document.createDocumentFragment();
+                let cursor = 0;
+                intersections.forEach(highlight => {
+                    const localStart = Math.max(0, highlight.start - start);
+                    const localEnd = Math.min(value.length, highlight.end - start);
+                    if (localStart < cursor || localEnd <= localStart) return;
+                    if (localStart > cursor) fragment.appendChild(document.createTextNode(value.slice(cursor, localStart)));
+                    const mark = document.createElement("mark");
+                    mark.className = "koba-reader-highlight";
+                    mark.dataset.annotationId = highlight.id;
+                    mark.textContent = value.slice(localStart, localEnd);
+                    fragment.appendChild(mark);
+                    cursor = localEnd;
+                });
+                if (cursor < value.length) fragment.appendChild(document.createTextNode(value.slice(cursor)));
+                node.replaceWith(fragment);
             });
-            if (cursor < sourceText.length) body.appendChild(document.createTextNode(sourceText.slice(cursor)));
         }
 
         function selectionOffset(body, node, offset) {
@@ -1906,30 +2082,108 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             page.append(heading, body); return page;
         }
 
+        function resolveIllustratedPageIdentity(presentation, preferredIdentity = null) {
+            if (!presentation?.chapterId || !Array.isArray(presentation.pages) || !presentation.pages.length) return null;
+            const preferredChapterId = String(preferredIdentity?.chapterId || "");
+            const preferredPageId = String(preferredIdentity?.pageId || "");
+            const exactPage = preferredChapterId === String(presentation.chapterId) && preferredPageId
+                ? presentation.pages.find(page => String(page?.id || "") === preferredPageId)
+                : null;
+            const page = exactPage || presentation.pages[0];
+            if (!page?.id) return null;
+            return {
+                chapterId: String(presentation.chapterId),
+                pageId: String(page.id),
+                chapterPageIndex: Number(page.chapterPageIndex) || 0,
+            };
+        }
+
+        function setActiveIllustratedPageIdentity(preferredIdentity = activeIllustratedPageIdentity) {
+            activeIllustratedPageIdentity = resolveIllustratedPageIdentity(
+                readerPages[currentIndex],
+                preferredIdentity
+            );
+            return activeIllustratedPageIdentity;
+        }
+
+        // Progress is optional: rendering a page must not depend on available storage.
+        function storeProgress(value) {
+            try { localStorage.setItem(progressKey, JSON.stringify(value)); } catch {}
+        }
+
         function saveReaderProgress() {
             if (illustratedBook) {
-                const presentation = readerPages[currentIndex];
-                const page = presentation?.pages?.[0];
-                if (!page || !presentation.chapterId || !page.id) return;
-                localStorage.setItem(progressKey, JSON.stringify({
+                const identity = setActiveIllustratedPageIdentity();
+                if (!identity) return;
+                storeProgress({
                     layoutMode: "illustrated_pages",
-                    chapterId: presentation.chapterId,
-                    pageId: String(page.id),
-                    chapterPageIndex: Number(page.chapterPageIndex) || 0,
+                    chapterId: identity.chapterId,
+                    pageId: identity.pageId,
+                    chapterPageIndex: identity.chapterPageIndex,
                     sectionIndex: currentIndex,
-                }));
+                });
                 return;
             }
-            localStorage.setItem(progressKey, JSON.stringify({
+            storeProgress({
                 sectionIndex: currentIndex,
                 visualPage: currentVisualPage,
-            }));
+                ...(currentContentAnchor ? { contentAnchor: currentContentAnchor } : {}),
+            });
         }
+
+        window.addEventListener("koba:illustrated-page-selected", event => {
+            if (!illustratedBook) return;
+            const identity = setActiveIllustratedPageIdentity(event.detail || null);
+            if (identity) saveReaderProgress();
+        });
 
         function activePaginatedNode() {
             const node = readerPages[currentIndex]?.node;
             return node?.classList?.contains("koba-reader-paginated") ? node : null;
         }
+
+        // KOBA_REFLOWABLE_CONTENT_ANCHOR_START
+        function normalizedContentAnchor(value) {
+            const blockIndex = Number(value?.blockIndex);
+            const fragmentIndex = Number(value?.fragmentIndex);
+            return Number.isInteger(blockIndex) && blockIndex >= 0 && Number.isInteger(fragmentIndex) && fragmentIndex >= 0
+                ? { blockIndex, fragmentIndex }
+                : null;
+        }
+
+        function paginatedContentBlocks(paginatedNode = activePaginatedNode()) {
+            const body = paginatedNode?.querySelector?.(".koba-reader-copy");
+            return body ? [...body.children].filter(node => node instanceof HTMLElement) : [];
+        }
+
+        function rectVisualPage(rect, paginatedNode, pageWidth) {
+            const pageRect = paginatedNode.getBoundingClientRect();
+            return Math.max(0, Math.floor((rect.left - pageRect.left + paginatedNode.scrollLeft + 1) / pageWidth));
+        }
+
+        function contentAnchorForVisualPage(paginatedNode = activePaginatedNode()) {
+            if (!paginatedNode) return null;
+            const pageWidth = Math.max(1, paginatedNode.clientWidth);
+            const blocks = paginatedContentBlocks(paginatedNode);
+            for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+                const rects = [...blocks[blockIndex].getClientRects()];
+                const fragmentIndex = rects.findIndex(rect => rectVisualPage(rect, paginatedNode, pageWidth) === currentVisualPage);
+                if (fragmentIndex >= 0) return { blockIndex, fragmentIndex };
+            }
+            return null;
+        }
+
+        function visualPageForContentAnchor(anchor, paginatedNode = activePaginatedNode()) {
+            const normalized = normalizedContentAnchor(anchor);
+            if (!normalized || !paginatedNode) return null;
+            const block = paginatedContentBlocks(paginatedNode)[normalized.blockIndex];
+            if (!block) return null;
+            const rects = [...block.getClientRects()];
+            if (!rects.length) return null;
+            const fragment = rects[Math.min(normalized.fragmentIndex, rects.length - 1)];
+            return rectVisualPage(fragment, paginatedNode, Math.max(1, paginatedNode.clientWidth));
+        }
+        // KOBA_REFLOWABLE_CONTENT_ANCHOR_END
 
         function scrollToCurrentVisualPage(behavior = "smooth") {
             const paginatedNode = activePaginatedNode();
@@ -1942,12 +2196,14 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             });
         }
 
-        function measureActivePagination() {
+        function measureActivePagination(options = {}) {
             if (!readerPages.length) return;
             const paginatedNode = activePaginatedNode();
             if (!paginatedNode) {
                 currentVisualPage = 0;
                 currentVisualPageCount = 1;
+                currentContentAnchor = null;
+                restoreContentAnchorOnNextMeasure = false;
                 updateReaderControls();
                 saveReaderProgress();
                 return;
@@ -1956,8 +2212,19 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             paginatedNode.style.columnWidth = `${pageWidth}px`;
             paginatedNode.style.columnGap = "0px";
             currentVisualPageCount = Math.max(1, Math.round(paginatedNode.scrollWidth / pageWidth));
-            currentVisualPage = Math.min(Math.max(0, currentVisualPage), currentVisualPageCount - 1);
+            const shouldRestoreAnchor = options.preserveContentAnchor === true || restoreContentAnchorOnNextMeasure;
+            const preservedAnchor = shouldRestoreAnchor ? normalizedContentAnchor(currentContentAnchor) : null;
+            const anchoredVisualPage = shouldRestoreAnchor
+                ? visualPageForContentAnchor(preservedAnchor, paginatedNode)
+                : null;
+            currentVisualPage = Number.isInteger(anchoredVisualPage)
+                ? Math.min(Math.max(0, anchoredVisualPage), currentVisualPageCount - 1)
+                : Math.min(Math.max(0, currentVisualPage), currentVisualPageCount - 1);
+            restoreContentAnchorOnNextMeasure = false;
             scrollToCurrentVisualPage("auto");
+            currentContentAnchor = Number.isInteger(anchoredVisualPage) && preservedAnchor
+                ? preservedAnchor
+                : contentAnchorForVisualPage(paginatedNode);
             updateReaderControls();
             saveReaderProgress();
         }
@@ -1973,6 +2240,13 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
                     Math.max(0, Math.round(paginatedNode.scrollLeft / pageWidth))
                 );
                 scrollToCurrentVisualPage("smooth");
+                // A compressed one-page layout cannot express which logical block was
+                // selected before reflow. Retain that anchor until the content spans
+                // multiple visual pages again; otherwise the scroll event caused by
+                // programmatic reflow would always replace it with the first block.
+                if (currentVisualPageCount > 1 || !normalizedContentAnchor(currentContentAnchor)) {
+                    currentContentAnchor = contentAnchorForVisualPage(paginatedNode);
+                }
                 updateReaderControls();
                 saveReaderProgress();
             };
@@ -2012,8 +2286,9 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             paginatedNode.addEventListener("touchend", () => window.setTimeout(captureAnnotationSelection, 50), { passive: true });
         }
 
-        async function renderPage() {
+        async function renderPage(options = {}) {
             if (!readerPages.length || isTransitioning) return;
+            window.KobaIllustratedPages?.closeExpandedViewer?.({ restoreFocus: false });
             isTransitioning = true;
 
             if (illustratedBook) {
@@ -2032,9 +2307,17 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             const activePage = readerPages[currentIndex];
             applyHighlights(currentIndex);
             container.replaceChildren(activePage.node);
+            if (illustratedBook) {
+                setActiveIllustratedPageIdentity(
+                    options.preferredIllustratedIdentity || activeIllustratedPageIdentity
+                );
+            }
             bindActivePaginationEvents();
             await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             measureActivePagination();
+            if (options.focusIdentity) {
+                window.KobaIllustratedPages?.focusPageTrigger?.(options.focusIdentity);
+            }
 
             if (!reduceMotion) {
                 requestAnimationFrame(() => { container.style.opacity = "1"; });
@@ -2097,19 +2380,25 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
         function refreshIllustratedLayout() {
             if (!illustratedBook || !window.KobaIllustratedPages) return false;
             const activePresentation = readerPages[currentIndex];
-            const activeProgress = activePresentation?.pages?.[0]
-                ? {
-                    chapterId: activePresentation.chapterId,
-                    pageId: String(activePresentation.pages[0].id || ""),
-                    chapterPageIndex: Number(activePresentation.pages[0].chapterPageIndex) || 0,
-                }
-                : null;
+            const expandedIdentity = window.KobaIllustratedPages.getExpandedViewerIdentity?.();
+            const activeProgress = expandedIdentity || resolveIllustratedPageIdentity(
+                activePresentation,
+                activeIllustratedPageIdentity
+            );
+            window.KobaIllustratedPages.closeExpandedViewer?.({ restoreFocus: false });
             const rebuilt = window.KobaIllustratedPages.buildReaderPages(illustratedBook, {
                 width: Math.max(1, container.clientWidth),
                 height: Math.max(1, container.clientHeight),
             });
             const signature = rebuilt.map(item => item.pages.length).join(",");
-            if (signature === illustratedGroupSignature) return true;
+            if (signature === illustratedGroupSignature) {
+                activeIllustratedPageIdentity = activeProgress;
+                saveReaderProgress();
+                if (expandedIdentity) {
+                    window.KobaIllustratedPages.focusPageTrigger?.(expandedIdentity);
+                }
+                return true;
+            }
             illustratedGroupSignature = signature;
             const coverOffset = readerPages[0]?.type === "cover" ? 1 : 0;
             window.KobaIllustratedPages.maintainActiveWindow(readerPages, -10, "#111111");
@@ -2117,18 +2406,24 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             currentIndex = activeProgress
                 ? coverOffset + window.KobaIllustratedPages.locateProgress(rebuilt, activeProgress)
                 : 0;
+            activeIllustratedPageIdentity = activeProgress;
             currentVisualPage = 0;
-            void renderPage();
+            void renderPage({
+                preferredIllustratedIdentity: activeProgress,
+                focusIdentity: expandedIdentity ? activeProgress : null,
+            });
             return true;
         }
         window.addEventListener("resize", () => {
             window.clearTimeout(resizeTimer);
-            resizeTimer = window.setTimeout(() => { if (!refreshIllustratedLayout()) measureActivePagination(); }, 120);
+            restoreContentAnchorOnNextMeasure = true;
+            resizeTimer = window.setTimeout(() => { if (!refreshIllustratedLayout()) measureActivePagination({ preserveContentAnchor: true }); }, 120);
         }, { passive: true });
         if ("ResizeObserver" in window) {
             const readerResizeObserver = new ResizeObserver(() => {
                 window.clearTimeout(resizeTimer);
-                resizeTimer = window.setTimeout(() => { if (!refreshIllustratedLayout()) measureActivePagination(); }, 80);
+                restoreContentAnchorOnNextMeasure = true;
+                resizeTimer = window.setTimeout(() => { if (!refreshIllustratedLayout()) measureActivePagination({ preserveContentAnchor: true }); }, 80);
             });
             readerResizeObserver.observe(container);
         }
@@ -2166,15 +2461,18 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
                     readerPages.push(...illustratedPages);
                     if (!readerPages.length) throw new Error("This illustrated publication does not contain any available pages.");
                     settingsButton.hidden = true;
-                    settingsPanel.hidden = true;
+                    closeSettingsPanel({ immediate: true, restoreFocus: false });
                     let savedProgress = null;
                     try { savedProgress = JSON.parse(localStorage.getItem(progressKey) || "null"); } catch (error) { savedProgress = null; }
                     const coverOffset = readerPages[0]?.type === "cover" ? 1 : 0;
                     currentIndex = savedProgress?.chapterId && savedProgress?.pageId
                         ? coverOffset + window.KobaIllustratedPages.locateProgress(illustratedPages, savedProgress)
                         : 0;
+                    activeIllustratedPageIdentity = savedProgress?.chapterId && savedProgress?.pageId
+                        ? savedProgress
+                        : null;
                     currentVisualPage = 0;
-                    renderPage();
+                    renderPage({ preferredIllustratedIdentity: activeIllustratedPageIdentity });
                     resetHUDTimeout();
                     if (typeof window.revealMediaCanvas === "function") window.revealMediaCanvas();
                     return;
@@ -2200,7 +2498,8 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
                 loadReaderPreferences();
                 readerPages.forEach((page, pageIndex) => applyHighlights(pageIndex));
 
-                const savedProgressValue = localStorage.getItem(progressKey);
+                let savedProgressValue = null;
+                try { savedProgressValue = localStorage.getItem(progressKey); } catch {}
                 let savedSectionIndex = 0;
                 let savedVisualPage = 0;
                 try {
@@ -2208,6 +2507,8 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
                     if (parsedProgress && typeof parsedProgress === "object") {
                         savedSectionIndex = Number(parsedProgress.sectionIndex) || 0;
                         savedVisualPage = Number(parsedProgress.visualPage) || 0;
+                        currentContentAnchor = normalizedContentAnchor(parsedProgress.contentAnchor);
+                        restoreContentAnchorOnNextMeasure = currentContentAnchor !== null;
                     } else if (Number.isInteger(parsedProgress)) {
                         savedSectionIndex = parsedProgress;
                     }
@@ -2262,6 +2563,8 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
         }
 
         function applyReaderPreferences(save = true) {
+            currentContentAnchor = contentAnchorForVisualPage() || currentContentAnchor;
+            restoreContentAnchorOnNextMeasure = currentContentAnchor !== null;
             const themeColors = {
                 "#fffdf7": "#221f1a",
                 "#ffffff": "#111111",
@@ -2281,7 +2584,7 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
 
             viewportCard.dataset.readerTheme = selectedBg === "#1f2933" ? "dark" : "light";
             if (save) saveReaderPreferences();
-            if (readerPages.length) window.setTimeout(measureActivePagination, 0);
+            if (readerPages.length) window.setTimeout(() => measureActivePagination({ preserveContentAnchor: true }), 0);
         }
 
         async function toggleFullscreenMode() {
@@ -2311,7 +2614,8 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             } else {
                 viewportCard.style.removeProperty("height");
             }
-            window.setTimeout(measureActivePagination, 100);
+            restoreContentAnchorOnNextMeasure = true;
+            window.setTimeout(() => measureActivePagination({ preserveContentAnchor: true }), 100);
             showHUD();
         });
 
@@ -2319,10 +2623,10 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
 
         settingsButton.addEventListener("click", (event) => {
             event.stopPropagation();
-            if (settingsPanel.hidden) {
-                settingsPanel.hidden = false; void settingsPanel.offsetHeight; settingsPanel.style.opacity = "1";
+            if (settingsPanel.hidden || settingsPanel.getAttribute("aria-hidden") === "true") {
+                openSettingsPanel();
             } else {
-                settingsPanel.style.opacity = "0"; setTimeout(() => { settingsPanel.hidden = true; }, 200);
+                closeSettingsPanel();
             }
             resetHUDTimeout();
         });
@@ -2335,9 +2639,11 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
 
         function showNextPage() {
             if (isTransitioning) return;
+            if (window.KobaIllustratedPages?.closeExpandedViewer?.()) return;
             if (currentVisualPage < currentVisualPageCount - 1) {
                 currentVisualPage += 1;
                 scrollToCurrentVisualPage();
+                currentContentAnchor = contentAnchorForVisualPage();
                 updateReaderControls();
                 saveReaderProgress();
                 return;
@@ -2345,15 +2651,19 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             if (currentIndex < readerPages.length - 1) {
                 currentIndex += 1;
                 currentVisualPage = 0;
+                currentContentAnchor = null;
+                restoreContentAnchorOnNextMeasure = false;
                 renderPage();
             }
         }
 
         function showPreviousPage() {
             if (isTransitioning) return;
+            if (window.KobaIllustratedPages?.closeExpandedViewer?.()) return;
             if (currentVisualPage > 0) {
                 currentVisualPage -= 1;
                 scrollToCurrentVisualPage();
+                currentContentAnchor = contentAnchorForVisualPage();
                 updateReaderControls();
                 saveReaderProgress();
                 return;
@@ -2361,6 +2671,8 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             if (currentIndex > 0) {
                 currentIndex -= 1;
                 currentVisualPage = Number.MAX_SAFE_INTEGER;
+                currentContentAnchor = null;
+                restoreContentAnchorOnNextMeasure = false;
                 renderPage();
             }
         }

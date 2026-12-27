@@ -1,10 +1,10 @@
 /**
  * KOBA-I UNIVERSAL PLAYER
- * Version 6.2.0 - Illustrated Pages, Illustrated EPUB, Mobile Lock Screen, Media Session API & Fullscreen
+ * Version 6.2.1 - Reader Settings Isolation, Illustration Zoom/Pan, Illustrated Pages & EPUB
  */
 
 (function() {
-    const PLAYER_BUILD = '6.2.0-illustrated-pages';
+    const PLAYER_BUILD = '6.2.2-mobile-controls';
     const RESUME_VERSION = 1;
     const RESUME_PREFIX = 'koba_bloom_resume_v1';
     const RESUME_THROTTLE_MS = 5000;
@@ -66,6 +66,7 @@
     }
 
     function createResumeController(data, chapterCount, storage, clock = () => Date.now()) {
+        const ids = data.chapters.map(c => c?.chapterId || null);
         const tenantId = resumeScopeValue(
             data.tenantId || data.studioKey ||
             (window.JubileeConfig && window.JubileeConfig.studioKey)
@@ -91,6 +92,11 @@
                 return null;
             }
             const now = clock();
+            if (parsed?.chapterId) {
+                const index = ids.indexOf(parsed.chapterId);
+                if (index < 0 || ids.lastIndexOf(parsed.chapterId) !== index) return null;
+                parsed.chapterIndex = index;
+            }
             const valid = parsed &&
                 parsed.version === RESUME_VERSION &&
                 Number.isInteger(parsed.chapterIndex) &&
@@ -122,6 +128,7 @@
             try {
                 storage.setItem(storageKey, JSON.stringify({
                     version: RESUME_VERSION,
+                    chapterId: ids[chapterIndex],
                     chapterIndex,
                     position,
                     savedAt: now,
@@ -235,11 +242,14 @@
         const resumeController = mode === 'full' && !ebookPublication
             ? createResumeController(data, chapters.length, resumeStorage)
             : null;
-        let pendingResumeState = resumeController ? resumeController.read() : null;
-        let currentIndex = pendingResumeState ? pendingResumeState.chapterIndex : 0;
+        const explicitStart = Number.isInteger(data.startIndex) && data.startIndex >= 0 && data.startIndex < chapters.length;
+        let pendingResumeState = !explicitStart && resumeController ? resumeController.read() : null;
+        let currentIndex = explicitStart ? data.startIndex : pendingResumeState ? pendingResumeState.chapterIndex : 0;
+        let awaitingPlayback = explicitStart;
         let isPlaying = false;
         let mediaEl = null; 
         let transcriptData = null;
+        let activeTranscriptWord = null;
         let chapterLoadSequence = 0;
         let suppressResumeSave = false;
 
@@ -403,7 +413,7 @@
         }
 
         function persistResume(force = false) {
-            if (!resumeController || !mediaEl) return false;
+            if (!resumeController || !mediaEl || awaitingPlayback || suppressResumeSave) return false;
             return resumeController.save(currentIndex, Number(mediaEl.currentTime) || 0, { force });
         }
 
@@ -613,6 +623,11 @@
             // Property handlers replace the previous chapter's handlers rather
             // than accumulating duplicate listeners on the reused element.
             chapterMedia.ontimeupdate = updateProgress;
+            chapterMedia.onplaying = () => {
+                if (chapterMedia !== mediaEl || activeLoadSequence !== chapterLoadSequence) return;
+                awaitingPlayback = false;
+                persistResume(true);
+            };
             chapterMedia.onended = handleMediaEnded;
             chapterMedia.onpause = () => {
                 if (chapterMedia === mediaEl && !suppressResumeSave) persistResume(true);
@@ -662,7 +677,7 @@
             if(mode === 'full') { renderList(); loadTranscript(chap); }
 
             chapterMedia.load();
-            if (options.restore !== true && resumeController) {
+            if (options.restore !== true && resumeController && !awaitingPlayback) {
                 resumeController.save(currentIndex, 0, { force: true });
             }
             if (shouldAutoplay) {
@@ -714,7 +729,7 @@
         function handleMediaEnded() {
             const hasNextChapter = currentIndex < chapters.length - 1;
 
-            if (hasNextChapter) {
+            if (hasNextChapter && data.autoAdvance !== false) {
                 const completedChapter = currentIndex + 1;
                 console.info(
                     `[KOBA-I Bloom Player] Chapter ${completedChapter} completed. Advancing to chapter ${completedChapter + 1}.`
@@ -814,6 +829,7 @@
         function loadTranscript(chap) {
             if(!textBtn) return;
             transcriptData = null;
+            activeTranscriptWord = null;
             textBtn.style.opacity = '0.3';
             textBtn.style.cursor = 'default';
             
@@ -870,8 +886,11 @@
                     w.classList.remove('active');
                 }
             });
-            if(activeWord) {
-                activeWord.scrollIntoView({behavior: "smooth", block: "center", inline: "nearest"});
+            if(activeWord !== activeTranscriptWord) {
+                activeTranscriptWord = activeWord;
+                if(activeWord) {
+                    activeWord.scrollIntoView({behavior: "auto", block: "center", inline: "nearest"});
+                }
             }
         }
 
