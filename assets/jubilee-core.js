@@ -136,7 +136,15 @@
       try {
         publication = await fetchAuthorizedPublication(assetKey, canonicalSession.globalReaderToken);
       } catch (error) {
-        window.KobaReaderHandoff.clearTenant(canonicalSession.tenantId, canonicalSession.assetId, canonicalSession.principalType);
+        if (isAuthorizationFailure(error)) {
+          window.KobaReaderHandoff.clearTenant(canonicalSession.tenantId, canonicalSession.assetId, canonicalSession.principalType);
+        }
+        if (!paidPublication && canonicalSession.principalType === "firebase_uid" &&
+            error.status === 403 && error.payload?.code === "READER_PROFILE_UNAVAILABLE" &&
+            error.payload.freeChallenge === true) {
+          window.location.replace(`${baseDashboardUrl}/reader/free?assetId=${encodeURIComponent(assetKey)}${playbackQuery}`);
+          return;
+        }
         error.canonicalHandoff = true;
         throw error;
       }

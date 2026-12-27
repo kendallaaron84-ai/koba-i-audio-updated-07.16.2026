@@ -1589,11 +1589,20 @@ function koba_render_sovereign_reader_engine($post_id, $asset_key) {
             );
             const data = await response.json().catch(() => ({}));
             if (!response.ok) {
+                if (response.status !== 401 && response.status !== 403) {
+                    throw new Error(data?.error || "Publication temporarily unavailable. Try again later.");
+                }
                 window.KobaReaderHandoff.clearTenant(
                     canonicalSession.tenantId,
                     canonicalSession.assetId,
                     canonicalSession.principalType
                 );
+                if (!paidPublication && canonicalSession.principalType === "firebase_uid" &&
+                    response.status === 403 && data?.code === "READER_PROFILE_UNAVAILABLE" &&
+                    data.freeChallenge === true) {
+                    window.location.replace(`${baseUrl}/reader/free?assetId=${encodeURIComponent(assetKey)}`);
+                    return new Promise(() => {});
+                }
                 throw new Error(data?.error || "Canonical reader authorization was rejected.");
             }
             return data;
