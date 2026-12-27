@@ -25,9 +25,9 @@ function memoryStorage() {
 test("resume state is isolated by authoritative tenant and asset", () => {
   const api = loadResumeApi();
   const storage = memoryStorage();
-  const a = api.createResumeController({ tenantId: "studio_a", assetId: "abk_one" }, 2, storage, () => 10000);
-  const b = api.createResumeController({ tenantId: "studio_b", assetId: "abk_one" }, 2, storage, () => 10000);
-  const c = api.createResumeController({ tenantId: "studio_a", assetId: "abk_two" }, 2, storage, () => 10000);
+  const a = api.createResumeController({ tenantId: "studio_a", assetId: "abk_one", chapters: Array.from({length: 2}, (_, i) => ({chapterId: `chapter-${i}`})) }, 2, storage, () => 10000);
+  const b = api.createResumeController({ tenantId: "studio_b", assetId: "abk_one", chapters: Array.from({length: 2}, (_, i) => ({chapterId: `chapter-${i}`})) }, 2, storage, () => 10000);
+  const c = api.createResumeController({ tenantId: "studio_a", assetId: "abk_two", chapters: Array.from({length: 2}, (_, i) => ({chapterId: `chapter-${i}`})) }, 2, storage, () => 10000);
   assert.notEqual(a.storageKey, b.storageKey);
   assert.notEqual(a.storageKey, c.storageKey);
   assert.equal(a.save(1, 42, { force: true }), true);
@@ -36,11 +36,23 @@ test("resume state is isolated by authoritative tenant and asset", () => {
   assert.equal(c.read(), null);
 });
 
+test("resume follows the stable chapter ID and rejects missing or ambiguous targets", () => {
+  const api = loadResumeApi();
+  const storage = memoryStorage();
+  const open = (...ids) => api.createResumeController({
+    tenantId: "studio_a", assetId: "abk_one", chapters: ids.map(chapterId => ({chapterId})),
+  }, ids.length, storage, () => 10000);
+  assert.equal(open("one", "two").save(1, 42, { force: true }), true);
+  assert.equal(open("two", "one").read().chapterIndex, 0);
+  assert.equal(open("two", "two").read(), null);
+  assert.equal(open("one", "three").read(), null);
+});
+
 test("time updates are throttled while forced lifecycle saves remain immediate", () => {
   const api = loadResumeApi();
   const storage = memoryStorage();
   let now = 10000;
-  const controller = api.createResumeController({ tenantId: "studio_a", assetId: "abk_one" }, 3, storage, () => now);
+  const controller = api.createResumeController({ tenantId: "studio_a", assetId: "abk_one", chapters: Array.from({length: 3}, (_, i) => ({chapterId: `chapter-${i}`})) }, 3, storage, () => now);
   assert.equal(controller.save(0, 5), true);
   now += 1000;
   assert.equal(controller.save(0, 6), false);
@@ -53,7 +65,7 @@ test("corrupt, stale, future, and out-of-range resume records are rejected and r
   const api = loadResumeApi();
   const storage = memoryStorage();
   const now = 100 * 24 * 60 * 60 * 1000;
-  const controller = api.createResumeController({ tenantId: "studio_a", assetId: "abk_one" }, 2, storage, () => now);
+  const controller = api.createResumeController({ tenantId: "studio_a", assetId: "abk_one", chapters: Array.from({length: 2}, (_, i) => ({chapterId: `chapter-${i}`})) }, 2, storage, () => now);
 
   for (const value of [
     "not-json",
@@ -70,7 +82,7 @@ test("corrupt, stale, future, and out-of-range resume records are rejected and r
 test("restored media position must be inside the loaded chapter duration", () => {
   const api = loadResumeApi();
   const storage = memoryStorage();
-  const controller = api.createResumeController({ tenantId: "studio_a", assetId: "vid_one" }, 1, storage, () => 10000);
+  const controller = api.createResumeController({ tenantId: "studio_a", assetId: "vid_one", chapters: Array.from({length: 1}, (_, i) => ({chapterId: `chapter-${i}`})) }, 1, storage, () => 10000);
   controller.save(0, 25, { force: true });
   const state = controller.read();
   assert.equal(controller.positionForDuration(state, 60), 25);

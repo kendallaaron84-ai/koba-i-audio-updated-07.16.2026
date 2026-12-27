@@ -43,7 +43,7 @@ test("unknown publication taxonomy is isolated instead of merged into a book row
 test("grouping remains downstream of the authenticated tenant-scoped catalog request", async () => {
   const core = await readFile(new URL("assets/jubilee-core.js", root), "utf8");
   const render = core.slice(core.indexOf("async function renderAuthorLibrary"), core.indexOf("function renderCatalogError"));
-  assert.match(render, /requestJson\(targetUrl\.toString\(\)\)/);
-  assert.match(render, /buildCatalogGridUI\(container, result\.products\)/);
+  assert.match(render, /requestJson\(targetUrl\.toString\(\), \{cache: "no-store"\}\)/);
+  assert.match(render, /buildCatalogGridUI\(container, result\.products, catalogSection\)/);
   assert.doesNotMatch(render, /X-Studio-Key|searchParams\.set\("author"/);
 });

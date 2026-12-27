@@ -18,7 +18,7 @@ concurrency:
 jobs:
   php-and-regression:
     name: PHP ${{ matrix.php }} and plugin regression
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -45,7 +45,7 @@ jobs:
 
   illustrated-reader:
     name: Packaged reader browser acceptance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
