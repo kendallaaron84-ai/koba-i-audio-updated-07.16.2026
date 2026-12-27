@@ -106,6 +106,19 @@ $GLOBALS['test_user_id'] = 7;
 $GLOBALS['koba_gateway_application_password_user_id'] = 7;
 assert_error(
     koba_authorize_gateway_publication_write( new Test_Request( array() ) ),
+    'koba_gateway_studio_key_mismatch',
+    403
+);
+
+$binding = array( 'studioKey' => 'KOBA-AUDIO-12345678', 'targetWpOrigin' => 'https://author.example' );
+assert_error(
+    koba_authorize_gateway_publication_write( new Test_Request( array( 'targetWpOrigin' => 'https://other.example' ) + $binding ) ),
+    'koba_gateway_destination_mismatch',
+    403
+);
+$GLOBALS['test_capabilities'] = array( 'edit_posts' => true, 'edit_pages' => true );
+assert_error(
+    koba_authorize_gateway_publication_write( new Test_Request( $binding ) ),
     'koba_gateway_capability_required',
     403
 );
@@ -114,7 +127,7 @@ reset_state();
 $GLOBALS['test_user_id'] = 7;
 $GLOBALS['koba_gateway_application_password_user_id'] = 7;
 $GLOBALS['test_capabilities'] = array( 'edit_posts' => true, 'edit_pages' => true );
-if ( koba_authorize_gateway_publication_write( new Test_Request( array( 'status' => 'draft' ) ) ) !== true ) {
+if ( koba_authorize_gateway_publication_write( new Test_Request( $binding + array( 'status' => 'draft' ) ) ) !== true ) {
     throw new RuntimeException( 'Authorized draft gateway request was rejected.' );
 }
 
@@ -124,7 +137,7 @@ $GLOBALS['koba_gateway_application_password_user_id'] = 7;
 $GLOBALS['test_capabilities'] = array( 'edit_posts' => true, 'edit_pages' => true );
 assert_error(
     koba_authorize_gateway_publication_write(
-        new Test_Request( array( 'status' => 'draft', 'expectedPublicationId' => 31 ) )
+        new Test_Request( $binding + array( 'status' => 'draft', 'expectedPublicationId' => 31 ) )
     ),
     'koba_gateway_publication_forbidden',
     403

@@ -15,7 +15,7 @@ function compareNumericVersion(left, right) {
   return 0;
 }
 
-test("6.2.0 package metadata is staged while the production updater remains held at 6.1.0", async () => {
+test("6.3.4 plugin and bundled player pins; historical repository manifest is not the live feed", async () => {
   const [plugin, player, updater, composer, manifest, notes] = await Promise.all([
     readFile(new URL("koba-i-audio.php", pluginRoot), "utf8"),
     readFile(new URL("assets/bloom-player.js", pluginRoot), "utf8"),
@@ -25,17 +25,18 @@ test("6.2.0 package metadata is staged while the production updater remains held
     readFile(new URL("RELEASE-NOTES-6.2.0.md", releaseRoot), "utf8"),
   ]);
 
-  assert.match(plugin, /\* Version: 6\.2\.0/);
-  assert.match(plugin, /\* Description: Version 6\.2\.0:/);
-  assert.match(plugin, /define\( 'KOBA_IA_VERSION', '6\.2\.0' \);/);
-  assert.match(player, /const PLAYER_BUILD = '6\.2\.0-illustrated-pages';/);
+  assert.match(plugin, /\* Version: 6\.3\.4/);
+  assert.match(plugin, /\* Description: Author Studio with isolated Collections, chapter links and Play All\./);
+  assert.match(plugin, /define\( 'KOBA_IA_VERSION', '6\.3\.4' \);/);
+  assert.match(player, /const PLAYER_BUILD = '6\.2\.2-mobile-controls';/);
   assert.equal(composer.version, "6.2.0");
   assert.equal(manifest.version, "6.1.0");
   assert.match(manifest.download_url, /koba-i-audio-6\.1\.0\.zip$/);
   assert.match(notes, /production promotion remains on hold/i);
-  assert.match(updater, /version_compare\( \$this->github_response\['version'\], \$checked\[ \$this->plugin \], 'gt' \)/);
+  assert.match(updater, /\$installed = \(string\) \$transient->checked\[ \$this->plugin \];/);
+  assert.match(updater, /version_compare\( \$this->github_response\['version'\], \$installed, 'gt' \)/);
 });
 
-test("6.2.0 is newer than the 6.1.0 baseline", () => {
-  assert.equal(compareNumericVersion("6.2.0", "6.1.0"), 1);
+test("6.3.4 is newer than the 6.3.3 baseline", () => {
+  assert.equal(compareNumericVersion("6.3.4", "6.3.3"), 1);
 });

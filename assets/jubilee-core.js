@@ -4,12 +4,25 @@
   "use strict";
 
   const immersiveCanvasNode = document.getElementById("jubilee-bloom-root");
-  const catalogShelfNode = document.getElementById("jubilee-catalog-root");
+  const catalogShelfNodes = typeof document.querySelectorAll === "function"
+    ? Array.from(document.querySelectorAll(".jubilee-catalog-root, #jubilee-catalog-root, .jubilee-shelf-v1"))
+    : [document.getElementById("jubilee-catalog-root")].filter(Boolean);
   const config = typeof JubileeConfig !== "undefined" ? JubileeConfig : {};
   const baseDashboardUrl = String(config.dashboardUrl || "http://localhost:3000").replace(/\/$/, "");
   const READER_SESSION_STORAGE_KEY = "koba_reader_session";
   const READER_SESSION_VERSION = 2;
   const EXPIRATION_SKEW_MS = 30 * 1000;
+  let playbackQuery = "";
+  function parsePlaybackQuery() {
+    const q = new URLSearchParams(window.location.search);
+    const ids = q.getAll("chapterId"), modes = q.getAll("mode");
+    if (q.has("chapter") || ids.length + modes.length > 1 ||
+        (ids.length && !/^ch_[a-f0-9]{32}$/.test(ids[0])) ||
+        (modes.length && modes[0] !== "all")) {
+      throw new Error("Invalid chapter link. Open the publication from the bookshelf.");
+    }
+    return ids.length ? "&chapterId=" + ids[0] : modes.length ? "&mode=all" : "";
+  }
 
   if (immersiveCanvasNode) {
     const assetKey = immersiveCanvasNode.getAttribute("data-asset") || "";
@@ -19,24 +32,28 @@
 
     const handoffReady = window.KobaReaderHandoff ? window.KobaReaderHandoff.ready : Promise.resolve(null);
     handoffReady.then(() => {
+      playbackQuery = parsePlaybackQuery();
       const canonicalSession = window.KobaReaderHandoff
         ? window.KobaReaderHandoff.sessionForAsset(assetKey, studioKey)
         : null;
       if (paidPublication && !canonicalSession) {
-        window.location.replace(`${baseDashboardUrl}/reader/open?assetId=${encodeURIComponent(assetKey)}`);
+        window.location.replace(`${baseDashboardUrl}/reader/open?assetId=${encodeURIComponent(assetKey)}${playbackQuery}`);
         return;
       }
       return initializeImmersivePublication(assetKey, studioKey, paidPublication);
     }).catch((error) => {
       showImmersiveError(error instanceof Error ? error.message : "Unable to open this publication.");
     });
-  } else if (catalogShelfNode) {
-    const studioKey =
-      catalogShelfNode.getAttribute("data-studio-key") ||
-      String(config.studioKey || "");
-    const productType = catalogShelfNode.getAttribute("data-type") || "";
-    const catalogScope = catalogShelfNode.getAttribute("data-scope") === "global" ? "global" : "tenant";
-    const render = () => renderAuthorLibrary(studioKey, productType, catalogScope, catalogShelfNode);
+  } else if (catalogShelfNodes.length) {
+    const render = () => catalogShelfNodes.forEach((catalogShelfNode) => {
+      const studioKey =
+        catalogShelfNode.getAttribute("data-studio-key") ||
+        String(config.studioKey || "");
+      const productType = catalogShelfNode.getAttribute("data-type") || "";
+      const catalogScope = catalogShelfNode.getAttribute("data-scope") === "global" ? "global" : "tenant";
+      const catalogSection = catalogShelfNode.getAttribute("data-section") || "all";
+      renderAuthorLibrary(studioKey, productType, catalogScope, catalogSection, catalogShelfNode);
+    });
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", render, { once: true });
     } else {
@@ -115,14 +132,24 @@
       ? window.KobaReaderHandoff.sessionForAsset(assetKey, studioKey)
       : null;
     if (canonicalSession) {
+      let publication;
       try {
-        bootBloomPlayerWithData(await fetchAuthorizedPublication(assetKey, canonicalSession.globalReaderToken));
-        return;
+        publication = await fetchAuthorizedPublication(assetKey, canonicalSession.globalReaderToken);
       } catch (error) {
-        window.KobaReaderHandoff.clearTenant(canonicalSession.tenantId, canonicalSession.assetId, canonicalSession.principalType);
+        if (isAuthorizationFailure(error)) {
+          window.KobaReaderHandoff.clearTenant(canonicalSession.tenantId, canonicalSession.assetId, canonicalSession.principalType);
+        }
+        if (!paidPublication && canonicalSession.principalType === "firebase_uid" &&
+            error.status === 403 && error.payload?.code === "READER_PROFILE_UNAVAILABLE" &&
+            error.payload.freeChallenge === true) {
+          window.location.replace(`${baseDashboardUrl}/reader/free?assetId=${encodeURIComponent(assetKey)}${playbackQuery}`);
+          return;
+        }
         error.canonicalHandoff = true;
         throw error;
       }
+      bootBloomPlayerWithData(publication);
+      return;
     }
     const query = new URLSearchParams(window.location.search);
     const checkoutSessionId = query.get("session_id") || "";
@@ -177,7 +204,7 @@
     }
     const launcher = paidPublication ? "/reader/open" : "/reader/free";
     window.location.replace(
-      `${baseDashboardUrl}${launcher}?assetId=${encodeURIComponent(assetKey)}`
+      `${baseDashboardUrl}${launcher}?assetId=${encodeURIComponent(assetKey)}${playbackQuery}`
     );
   }
 
@@ -209,7 +236,12 @@
   }
 
   function showImmersiveError(message) {
-    const region = document.getElementById("koba-ui-error-region");
+    let region = document.getElementById("koba-ui-error-region");
+    if (!region && immersiveCanvasNode) {
+      region = document.createElement("p");
+      region.setAttribute("role", "alert");
+      immersiveCanvasNode.prepend(region);
+    }
     if (region) region.textContent = message || "";
   }
 
@@ -234,6 +266,12 @@
   }
 
   function bootBloomPlayerWithData(serverPayload) {
+    const chapters = Array.isArray(serverPayload.chapters) ? serverPayload.chapters : [];
+    const targetId = new URLSearchParams(playbackQuery).get("chapterId");
+    if (targetId && chapters.filter(c => c?.chapterId === targetId).length !== 1) {
+      showImmersiveError("This chapter is unavailable. Open the publication from the bookshelf.");
+      return;
+    }
     const vaultDoor = document.getElementById("koba-vault-door");
     if (vaultDoor) vaultDoor.style.display = "none";
     const pluginBaseUrl =
@@ -254,8 +292,9 @@
       bgImageUrl: serverPayload.bgImageUrl || serverPayload.bgImage || "",
       logoUrl: localizedLogoUrl,
       mediaType: serverPayload.mediaType || serverPayload.type || "Audiobook",
-      autoAdvance: serverPayload.autoAdvance !== false,
-      chapters: Array.isArray(serverPayload.chapters) ? serverPayload.chapters : []
+      autoAdvance: playbackQuery === "&mode=all" || serverPayload.autoAdvance !== false,
+      startIndex: targetId ? chapters.findIndex(c => c.chapterId === targetId) : playbackQuery ? 0 : null,
+      chapters
     };
     const playerRoot = document.getElementById("koba-bloom-root");
     const playerWrapper = document.getElementById("bloom-player-wrapper");
@@ -266,17 +305,30 @@
     window.initKobaBloomPlayer(playerRoot, window.kobaData, "full");
   }
 
-  async function renderAuthorLibrary(_studioKey, productType, catalogScope, container) {
+  async function renderAuthorLibrary(_studioKey, productType, catalogScope, catalogSection, container) {
     if (!config.apiUrl) return renderCatalogError(container, "The catalog service is not configured.");
     try {
       const targetUrl = new URL(config.apiUrl);
+      // Use one stable cache namespace after upgrading from a cacheable catalog.
+      targetUrl.searchParams.set("catalog_rev", "634");
+      const collection = container.getAttribute("data-collection");
+      if (container.classList.contains("jubilee-shelf-v1")) {
+        if (!/^col_[a-f0-9]{32}$/.test(collection || "") || catalogScope !== "tenant")
+          return renderCatalogError(container, "Collection unavailable.");
+        targetUrl.searchParams.set("collection", collection);
+      }
       targetUrl.searchParams.set("scope", catalogScope === "global" ? "global" : "tenant");
       if (productType) targetUrl.searchParams.set("type", productType);
-      const result = await requestJson(targetUrl.toString());
+      const result = await requestJson(targetUrl.toString(), {cache: "no-store"});
+      if (collection && (result.schema !== "shelves.v1" || result.collection !== collection ||
+          result.mode !== "collection" || result.scope !== "tenant")) {
+        return renderCatalogError(container, "Collection unavailable.");
+      }
+      if (collection) container.classList.add("jubilee-catalog-root");
       if (!Array.isArray(result.products) || result.products.length === 0) {
         return renderCatalogError(container, "No publications are available yet.");
       }
-      buildCatalogGridUI(container, result.products);
+      buildCatalogGridUI(container, result.products, catalogSection);
     } catch (error) {
       renderCatalogError(container, error instanceof Error ? error.message : "Unable to load the catalog.");
     }
@@ -341,6 +393,44 @@
     return "publication";
   }
 
+  function explicitCatalogPrice(item) {
+    const hasPrice = Object.prototype.hasOwnProperty.call(item, "price");
+    const hasUnitPrice = Object.prototype.hasOwnProperty.call(item, "unitPrice");
+    if (!hasPrice && !hasUnitPrice) return null;
+    const raw = hasPrice ? item.price : item.unitPrice;
+    if (raw === null || raw === undefined || raw === "") return null;
+    const numeric = typeof raw === "number" ? raw : Number(raw);
+    return Number.isFinite(numeric) && numeric >= 0 ? numeric : null;
+  }
+
+  function catalogFormats(item) {
+    const declared = Array.isArray(item.formats)
+      ? item.formats.filter((value) => typeof value === "string" && value.trim()).map((value) => value.trim())
+      : [];
+    if (declared.length) return declared;
+    const type = normalizeCatalogType(item);
+    if (type === "ebook") return ["E-book"];
+    if (type === "audiobook") return ["Audiobook"];
+    return ["Publication"];
+  }
+
+  function supportsCatalogFormat(item, family) {
+    const values = catalogFormats(item).map((value) => value.toLowerCase().replace(/[\s_-]+/g, ""));
+    const written = values.some((value) => /ebook|written|text|illustrated/.test(value));
+    const spoken = values.some((value) => /audio|audiobook|spoken|narrat/.test(value));
+    return family === "written" ? written : spoken;
+  }
+
+  function filterCatalogProducts(productsList, catalogSection) {
+    return productsList.filter((item) => {
+      const price = explicitCatalogPrice(item);
+      if (catalogSection === "paid") return price !== null && price > 0;
+      if (catalogSection === "written-free") return price === 0 && supportsCatalogFormat(item, "written");
+      if (catalogSection === "spoken-free") return price === 0 && supportsCatalogFormat(item, "spoken");
+      return price !== null;
+    });
+  }
+
   function groupCatalogProducts(productsList) {
     const definitions = [
       { key: "audiobook", label: "Audiobooks" },
@@ -354,22 +444,37 @@
       .filter((group) => group.products.length > 0);
   }
 
-  function buildCatalogGridUI(container, productsList) {
+  function buildCatalogGridUI(container, productsList, catalogSection = "all") {
     container.innerHTML = "";
+    const filteredProducts = filterCatalogProducts(productsList, catalogSection);
+    if (!filteredProducts.length) {
+      const emptyMessage = catalogSection === "written-free"
+        ? "Free written works will appear here when they are available."
+        : catalogSection === "spoken-free"
+          ? "Free spoken-word works will appear here when they are available."
+          : "No publications are available in this collection yet.";
+      return renderCatalogError(container, emptyMessage);
+    }
     const sectionBlock = document.createElement("div");
     sectionBlock.className = "jubilee-catalog-groups";
     sectionBlock.style.width = "100%";
-    sectionBlock.innerHTML = groupCatalogProducts(productsList).map((group) => `
-      <section class="jubilee-catalog-group" data-koba-catalog-group="${group.key}" aria-labelledby="koba-catalog-${group.key}">
-        <h3 id="koba-catalog-${group.key}" class="jubilee-catalog-group-title">${group.label}</h3>
+    sectionBlock.innerHTML = groupCatalogProducts(filteredProducts).map((group) => {
+      const headingId = `${container.id || "koba-catalog"}-${group.key}`;
+      return `
+      <section class="jubilee-catalog-group" data-koba-catalog-group="${group.key}" aria-labelledby="${escapeHtml(headingId)}">
+        <h3 id="${escapeHtml(headingId)}" class="jubilee-catalog-group-title">${group.label}</h3>
         <div class="jubilee-bookshelf-track">
         ${group.products.map((item) => {
           const assetKey = String(item.assetKey || item.id || "");
-          const numericPrice = Number(item.price ?? item.unitPrice ?? 0);
-          const isPaid = Number.isFinite(numericPrice) && numericPrice > 0;
-          const productType = String(item.type || "").toLowerCase();
-          const openLabel = productType === "ebook" ? "Open Book" : "Listen Now";
+          const numericPrice = explicitCatalogPrice(item);
+          const isPaid = numericPrice !== null && numericPrice > 0;
+          const openLabel = catalogSection === "written-free"
+            ? "Read Free"
+            : catalogSection === "spoken-free"
+              ? "Listen Free"
+              : normalizeCatalogType(item) === "ebook" ? "Open Book" : "Listen Now";
           const priceLabel = isPaid ? `$${numericPrice.toFixed(2)}` : "Free";
+          const formatLabel = catalogFormats(item).join(" · ");
           const synopsis = String(
             item.synopsis || item.description || item.summary || item.excerpt ||
             "A synopsis has not been added for this publication yet."
@@ -386,6 +491,7 @@
                 <section class="jubilee-card-face jubilee-card-front">
                   <img class="jubilee-card-cover" src="${escapeHtml(item.coverUrl || item.coverArtUrl || "")}" alt="${escapeHtml(item.title || "Publication cover")}" />
                   <h4 class="jubilee-card-title">${escapeHtml(item.title || "Untitled")}</h4>
+                  <div class="jubilee-product-format">${escapeHtml(formatLabel)}</div>
                   <div class="jubilee-product-price" data-product-price="${numericPrice}">${priceLabel}</div>
                   <div class="jubilee-card-primary" data-koba-card-actions>${primaryAction}</div>
                   ${recoveryLink}
@@ -401,7 +507,8 @@
             </article>`;
         }).join("")}
         </div>
-      </section>`).join("");
+      </section>`;
+    }).join("");
     let pointerStart = null;
     let suppressCardFlip = false;
     sectionBlock.addEventListener("pointerdown", (event) => {
